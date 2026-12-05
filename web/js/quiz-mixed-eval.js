@@ -127,11 +127,78 @@ export function treeEnvelopeFromResponse(q, response) {
   return { error: 'Incomplete tree model.' };
 }
 
-export function gradeQuestion(q, response) {
-  if (!isMixedKind(q.kind)) {
-    const chosen = response ?? null;
-    return { correct: chosen !== null && chosen === q.answer, response: chosen, answer: q.answer };
+function gradeChoice(q, response) {
+  const chosen = response ?? null;
+  return { correct: chosen !== null && chosen === q.answer, response: chosen, answer: q.answer };
+}
+
+function gradeAcceptedText(q, text, caseSensitive) {
+  const opts = { caseSensitive, stripTrailingPeriod: true };
+  const normalized = normalizeResponseText(text, opts);
+  const accepted = (q.accepted_answers || []).map(answer => normalizeResponseText(answer, opts));
+  return {
+    correct: normalized.length > 0 && accepted.includes(normalized),
+    response: text,
+    answer: q.display_answer || q.accepted_answers[0],
+  };
+}
+
+function gradeFillBlank(q, response) {
+  return gradeAcceptedText(q, response.trim(), Boolean(q.case_sensitive));
+}
+
+function gradeGrammarCorrection(q, response) {
+  const opts = { caseSensitive: Boolean(q.case_sensitive), stripTrailingPeriod: true };
+  const submitted = response.trim();
+  const original = normalizeResponseText(q.stimulus?.sentence || '', opts);
+  if (original && normalizeResponseText(submitted, opts) === original) {
+    return {
+      correct: false,
+      response: submitted,
+      answer: q.display_answer || q.accepted_answers[0],
+      reason: 'Submitted sentence leaves the original error unchanged.',
+    };
   }
+  return gradeAcceptedText(q, submitted, opts.caseSensitive);
+}
+
+function gradeReconstruction(q, response) {
+  return gradeAcceptedText(q, formatReconstructionAnswer(q, response), false);
+}
+
+function gradeTree(q, response) {
+  const converted = treeEnvelopeFromResponse(q, response);
+  if (converted.error) {
+    return {
+      correct: false,
+      response,
+      answer: q.expected_summary || q.expected_tree?.sentence || '',
+      reason: converted.error,
+    };
+  }
+  const actualShape = JSON.stringify(canonicalTreeShape(converted.envelope.root));
+  const expectedList = [q.expected_tree, ...(q.accepted_trees || [])].filter(Boolean);
+  const ok = expectedList.some(exp => JSON.stringify(canonicalTreeShape(exp.root)) === actualShape);
+  return {
+    correct: ok,
+    response,
+    evaluated_tree: converted.envelope,
+    answer: q.expected_summary || q.expected_tree?.sentence || '',
+    reason: ok ? '' : buildTreeDiffSummary(q.expected_tree, converted.envelope),
+  };
+}
+
+const gradingStrategies = new Map([
+  ['fill_blank', gradeFillBlank],
+  ['grammar_correction', gradeGrammarCorrection],
+  ['sentence_reconstruction', gradeReconstruction],
+  ['tree_builder', gradeTree],
+  ['syntax_correction', gradeTree],
+]);
+
+export function gradeQuestion(q, response) {
+  const grade = gradingStrategies.get(q.kind);
+  if (!grade) return gradeChoice(q, response);
   if (!isResponseProvided(q, response)) {
     return {
       correct: false,
@@ -140,59 +207,7 @@ export function gradeQuestion(q, response) {
       reason: 'No answer submitted.',
     };
   }
-  if (q.kind === 'fill_blank') {
-    const opts = { caseSensitive: Boolean(q.case_sensitive), stripTrailingPeriod: true };
-    const norm = normalizeResponseText(response, opts);
-    const accepted = (q.accepted_answers || []).map(a => normalizeResponseText(a, opts));
-    const ok = norm.length > 0 && accepted.includes(norm);
-    return { correct: ok, response: String(response).trim(), answer: q.display_answer || q.accepted_answers[0] };
-  }
-  if (q.kind === 'grammar_correction') {
-    const opts = { caseSensitive: Boolean(q.case_sensitive), stripTrailingPeriod: true };
-    const norm = normalizeResponseText(response, opts);
-    const originalNorm = normalizeResponseText(q.stimulus?.sentence || '', opts);
-    if (originalNorm && norm === originalNorm) {
-      return {
-        correct: false,
-        response: String(response).trim(),
-        answer: q.display_answer || q.accepted_answers[0],
-        reason: 'Submitted sentence leaves the original error unchanged.',
-      };
-    }
-    const accepted = (q.accepted_answers || []).map(a => normalizeResponseText(a, opts));
-    const ok = norm.length > 0 && accepted.includes(norm);
-    return { correct: ok, response: String(response).trim(), answer: q.display_answer || q.accepted_answers[0] };
-  }
-  if (q.kind === 'sentence_reconstruction') {
-    const built = formatReconstructionAnswer(q, response);
-    const opts = { caseSensitive: false, stripTrailingPeriod: true };
-    const norm = normalizeResponseText(built, opts);
-    const accepted = (q.accepted_answers || []).map(a => normalizeResponseText(a, opts));
-    const ok = norm.length > 0 && accepted.includes(norm);
-    return { correct: ok, response: built, answer: q.display_answer || q.accepted_answers[0] };
-  }
-  if (q.kind === 'tree_builder' || q.kind === 'syntax_correction') {
-    const converted = treeEnvelopeFromResponse(q, response);
-    if (converted.error) {
-      return {
-        correct: false,
-        response,
-        answer: q.expected_summary || q.expected_tree?.sentence || '',
-        reason: converted.error,
-      };
-    }
-    const actualShape = JSON.stringify(canonicalTreeShape(converted.envelope.root));
-    const expectedList = [q.expected_tree, ...(q.accepted_trees || [])].filter(Boolean);
-    const ok = expectedList.some(exp => JSON.stringify(canonicalTreeShape(exp.root)) === actualShape);
-    return {
-      correct: ok,
-      response,
-      evaluated_tree: converted.envelope,
-      answer: q.expected_summary || q.expected_tree?.sentence || '',
-      reason: ok ? '' : buildTreeDiffSummary(q.expected_tree, converted.envelope),
-    };
-  }
-  return { correct: false, response, answer: '' };
+  return grade(q, response);
 }
 
 export function validateMixedItems(items, curriculum) {
